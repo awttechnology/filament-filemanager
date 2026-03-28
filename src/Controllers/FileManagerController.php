@@ -10,6 +10,9 @@ use Illuminate\Support\Str;
 
 class FileManagerController
 {
+    /**
+     * Register file manager routes.
+     */
     public static function routes()
     {
         Route::middleware(['web', 'auth'])
@@ -25,64 +28,41 @@ class FileManagerController
                 Route::get('/file-preview/{encodedPath}', function ($encodedPath) {
                     try {
                         $path = urldecode(base64_decode(strtr($encodedPath, '-_', '+/')));
+                        $path = self::sanitizePath((string) $path);
                         $disk = config('filament-filemanager.disk', 'local');
-                        
-                        \Log::info('[FFM] File preview request:', [
-                            'encodedPath' => $encodedPath,
-                            'decodedPath' => $path,
-                            'disk' => $disk
-                        ]);
-                        
-                        if (!Storage::disk($disk)->exists($path)) {
-                            \Log::error('[FFM] File not found:', [
-                                'disk' => $disk,
-                                'path' => $path
-                            ]);
+                        $storage = Storage::disk($disk);
+
+                        if ($path === null || $path === '') {
+                            abort(403, 'Access denied');
+                        }
+
+                        if (!$storage->exists($path)) {
                             abort(404, 'File not found on disk: ' . $disk . ' path: ' . $path);
                         }
-                        
+
                         // For local disk, serve the file directly instead of redirecting
                         if ($disk === 'local') {
-                            $filePath = Storage::disk($disk)->path($path);
-                            if (!file_exists($filePath)) {
-                                \Log::error('[FFM] File path not found:', $filePath);
-                                abort(404, 'File not found: ' . $filePath);
-                            }
-                            
-                            $mimeType = mime_content_type($filePath);
-                            \Log::info('[FFM] Serving file:', [
-                                'filePath' => $filePath,
-                                'mimeType' => $mimeType
-                            ]);
-                            
-                            return response()->file($filePath, [
+                            $mimeType = $storage->mimeType($path) ?: 'application/octet-stream';
+
+                            return $storage->response($path, null, [
                                 'Content-Type' => $mimeType,
                                 'Cache-Control' => 'public, max-age=3600'
                             ]);
                         }
-                        
+
                         // For other disks, try to get the URL
                         try {
-                            $url = Storage::disk($disk)->url($path);
+                            $url = $storage->url($path);
                             return redirect($url);
                         } catch (\Exception $e) {
                             // If URL generation fails, serve the file directly
-                            $filePath = Storage::disk($disk)->path($path);
-                            if (file_exists($filePath)) {
-                                $mimeType = mime_content_type($filePath);
-                                return response()->file($filePath, [
-                                    'Content-Type' => $mimeType,
-                                    'Cache-Control' => 'public, max-age=3600'
-                                ]);
-                            }
-                            abort(404, 'File not accessible');
+                            $mimeType = $storage->mimeType($path) ?: 'application/octet-stream';
+                            return $storage->response($path, null, [
+                                'Content-Type' => $mimeType,
+                                'Cache-Control' => 'public, max-age=3600'
+                            ]);
                         }
                     } catch (\Exception $e) {
-                        \Log::error('[FFM] File preview error:', [
-                            'encodedPath' => $encodedPath,
-                            'error' => $e->getMessage(),
-                            'trace' => $e->getTraceAsString()
-                        ]);
                         abort(500, 'File preview error: ' . $e->getMessage());
                     }
                 })->where('encodedPath', '.*')->name('file-preview');
@@ -90,57 +70,54 @@ class FileManagerController
             });
     }
 
+    /**
+     * Display the file manager view with folders, files, and breadcrumbs.
+     */
     public function index(Request $request)
     {
         $disk = config("filament-filemanager.disk", 'local');
+        $storage = Storage::disk($disk);
         $type = $request->query('type');
-        $path = trim(str_replace(['..', '\\'], ['.', '/'], (string)$request->query('path', '')), '/');
-        $root = Storage::disk($disk)->path('');
-        if (!is_dir($root) && !mkdir($root, 0755, true)) {
-            return response()->json(['ok' => false, 'error' => 'Failed to create root directory'], 500);
-        }
-        $current = $path ? $root . DIRECTORY_SEPARATOR . $path : $root;
-        $realCurrent = realpath($current) ?: $current;
-        $realRoot = realpath($root) ?: $root;
-        if (!str_starts_with($realCurrent, $realRoot)) {
+        $path = self::sanitizePath((string) $request->query('path', ''));
+
+        if ($path === null) {
             abort(403, 'Access denied');
         }
-        if (!is_dir($current)) {
-            $current = $root;
+
+        if ($path !== '' && !$storage->directoryExists($path)) {
             $path = '';
         }
-        $dirs = collect(glob($current . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR))
-            ->map(function ($dir) use ($root) {
-                $name = basename($dir);
-                $rel = trim(str_replace($root, '', $dir), '\\/');
+
+        $dirs = collect($storage->directories($path))
+            ->map(function (string $directory) use ($storage) {
                 return [
-                    'name' => $name,
-                    'path' => $rel,
+                    'name' => basename($directory),
+                    'path' => $directory,
                     'size' => 0,
-                    'mtime' => filemtime($dir) ?: null,
+                    'mtime' => $this->lastModified($storage, $directory),
                 ];
             })->values();
-        $allFiles = glob($current . DIRECTORY_SEPARATOR . '*');
-        $files = collect($allFiles)
-            ->filter(fn($p) => is_file($p))
-            ->map(function ($p) use ($root, $disk) {
-                $filename = basename($p);
-                $rel = trim(str_replace($root, '', $p), '\\/');
+
+        $files = collect($storage->files($path))
+            ->map(function (string $filePath) use ($disk, $storage) {
+                $filename = basename($filePath);
                 $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
-                $normalized = ltrim(str_replace('\\', '/', $rel), '/');
+                $normalized = ltrim(str_replace('\\', '/', $filePath), '/');
                 $url = route('filament-filemanager.file-manager.serve', ['path' => $normalized]) . '?disk=' . urlencode($disk);
+
                 return [
                     'name' => $filename,
                     'url' => $url,
                     'ext' => $ext,
                     'path' => $normalized,
-                    'size' => filesize($p) ?: 0,
-                    'mtime' => filemtime($p) ?: null,
+                    'size' => $this->size($storage, $filePath),
+                    'mtime' => $this->lastModified($storage, $filePath),
                 ];
             })->values();
+
         if ($type === 'image') {
             $imageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
-            $files = $files->filter(fn($f) => in_array($f['ext'], $imageExts));
+            $files = $files->filter(fn($f) => in_array($f['ext'], $imageExts, true))->values();
         }
         $breadcrumbs = [];
         $acc = '';
@@ -160,6 +137,9 @@ class FileManagerController
         ]);
     }
 
+    /**
+     * Upload a file into the current storage path.
+     */
     public function upload(Request $request)
     {
         $allowedMimes = config('filament-filemanager.allowed_mimes', []);
@@ -169,32 +149,34 @@ class FileManagerController
             'path' => ['nullable', 'string'],
         ]);
         $file = $request->file('file');
-        $path = trim(str_replace(['..', '\\'], ['.', '/'], (string)$request->string('path')), '/');
+        $path = self::sanitizePath((string) $request->string('path'));
         $disk = config('filament-filemanager.disk', 'local');
-        $root = Storage::disk($disk)->path('');
-        $directory = $path ? $root . DIRECTORY_SEPARATOR . $path : $root;
-        $realDirectory = realpath($directory) ?: $directory;
-        $realRoot = realpath($root) ?: $root;
-        if (!str_starts_with($realDirectory, $realRoot)) {
+        $storage = Storage::disk($disk);
+
+        if ($path === null || !$file) {
             return response()->json(['ok' => false, 'error' => 'Access denied'], 403);
         }
-        if (!is_dir($directory) && !mkdir($directory, 0755, true)) {
+
+        if ($path !== '' && !$storage->directoryExists($path) && !$storage->makeDirectory($path)) {
             return response()->json(['ok' => false, 'error' => 'Failed to create directory'], 500);
         }
-        if (!is_writable($directory)) {
-            return response()->json(['ok' => false, 'error' => 'Directory is not writable'], 403);
-        }
+
         $ext = strtolower($file->getClientOriginalExtension());
         $safeName = time() . '_' . Str::random(8) . ($ext ? '.' . $ext : '');
+
+        $relPath = ($path ? trim($path, '/') . '/' : '') . $safeName;
+
         try {
-            $file->move($directory, $safeName);
+            $storedPath = $storage->putFileAs($path, $file, $safeName);
+            if ($storedPath === false) {
+                throw new \RuntimeException('Upload failed.');
+            }
         } catch (\Exception $e) {
             return response()->json(['ok' => false, 'error' => 'Failed to upload file: ' . $e->getMessage()], 500);
         }
-        $relPath = ($path ? trim($path, '/') . '/' : '') . $safeName;
-        $fullPath = $directory . DIRECTORY_SEPARATOR . $safeName;
-        $size = @filesize($fullPath) ?: 0;
-        $mtime = @filemtime($fullPath) ?: null;
+
+        $size = $this->size($storage, $relPath);
+        $mtime = $this->lastModified($storage, $relPath);
 
         // Build a public URL for the file if the disk supports it, otherwise fall back to serve route
         try {
@@ -214,6 +196,9 @@ class FileManagerController
         ]);
     }
 
+    /**
+     * Rename a file or directory on the configured disk.
+     */
     public function rename(Request $request)
     {
         $request->validate([
@@ -221,35 +206,37 @@ class FileManagerController
             'name' => ['required', 'string', 'regex:/^[A-Za-z0-9_\-\.]+$/'],
         ]);
         $disk = config('filament-filemanager.disk', 'local');
-        $root = Storage::disk($disk)->path('');
-        $rel = trim(str_replace(['..', '\\'], ['.', '/'], (string)$request->path), '/');
-        $relDs = str_replace('/', DIRECTORY_SEPARATOR, $rel);
-        $src = $root . DIRECTORY_SEPARATOR . $relDs;
-        $realSrc = realpath($src) ?: $src;
-        $realRoot = realpath($root) ?: $root;
-        if (!str_starts_with($realSrc, $realRoot)) {
+        $storage = Storage::disk($disk);
+        $rel = self::sanitizePath((string) $request->path);
+
+        if ($rel === null || $rel === '') {
             return response()->json(['ok' => false, 'error' => 'Access denied'], 403);
         }
-        $parent = dirname($src);
-        $dst = $parent . DIRECTORY_SEPARATOR . $request->name;
-        if (!file_exists($src)) {
+
+        $parent = trim(str_replace('\\', '/', dirname($rel)), '/');
+        if ($parent === '.') {
+            $parent = '';
+        }
+
+        $dst = $parent !== '' ? $parent . '/' . $request->name : $request->name;
+
+        if (!$storage->exists($rel) && !$storage->directoryExists($rel)) {
             return response()->json(['ok' => false, 'error' => 'File/folder not found'], 404);
         }
-        if (file_exists($dst)) {
+
+        if ($storage->exists($dst) || $storage->directoryExists($dst)) {
             return response()->json(['ok' => false, 'error' => 'Target already exists'], 409);
         }
-        if (!is_writable($parent)) {
-            return response()->json(['ok' => false, 'error' => 'Directory is not writable'], 403);
-        }
+
         try {
-            if (!rename($src, $dst)) {
+            if (!$storage->move($rel, $dst)) {
                 throw new \Exception('Rename failed');
             }
         } catch (\Exception $e) {
             return response()->json([
                 'ok' => false,
                 'error' => 'Rename failed: ' . $e->getMessage(),
-                'src' => $src,
+                'src' => $rel,
                 'dst' => $dst,
             ], 422);
         }
@@ -257,6 +244,9 @@ class FileManagerController
         return response()->json(['ok' => true, 'name' => $newName]);
     }
 
+    /**
+     * Create a new directory in the requested storage path.
+     */
     public function folder(Request $request)
     {
         $request->validate([
@@ -264,16 +254,21 @@ class FileManagerController
             'path' => ['nullable', 'string'],
         ]);
         $disk = config('filament-filemanager.disk', 'local');
-        $root = Storage::disk($disk)->path('');
-        $path = trim(str_replace(['..', '\\'], ['.', '/'], (string)$request->string('path')), '/');
-        $dir = $root . DIRECTORY_SEPARATOR . ($path ? $path . DIRECTORY_SEPARATOR : '') . $request->name;
-        $realDir = realpath($dir) ?: $dir;
-        $realRoot = realpath($root) ?: $root;
-        if (str_starts_with($realDir, $realRoot) && is_dir($dir)) {
+        $storage = Storage::disk($disk);
+        $path = self::sanitizePath((string) $request->string('path'));
+
+        if ($path === null) {
+            return response()->json(['ok' => false, 'error' => 'Access denied'], 403);
+        }
+
+        $dir = ($path ? trim($path, '/') . '/' : '') . $request->name;
+
+        if ($storage->directoryExists($dir) || $storage->exists($dir)) {
             return response()->json(['ok' => false, 'error' => 'Folder already exists'], 409);
         }
+
         try {
-            if (!mkdir($dir, 0755, true)) {
+            if (!$storage->makeDirectory($dir)) {
                 throw new \Exception('Failed to create folder');
             }
         } catch (\Exception $e) {
@@ -282,6 +277,9 @@ class FileManagerController
         return response()->json(['ok' => true]);
     }
 
+    /**
+     * Delete a file or directory from the configured disk.
+     */
     public function delete(Request $request)
     {
         try {
@@ -289,52 +287,30 @@ class FileManagerController
                 'path' => ['required', 'string'],
             ]);
             $disk = config('filament-filemanager.disk', 'local');
-            $root = Storage::disk($disk)->path('');
-            $rel = trim(str_replace(['..', '\\'], ['.', '/'], (string)$request->path), '/');
-            $relDs = str_replace('/', DIRECTORY_SEPARATOR, $rel);
-            $target = $root . DIRECTORY_SEPARATOR . $relDs;
-            $realTarget = realpath($target) ?: $target;
-            $realRoot = realpath($root) ?: $root;
-            if (!str_starts_with($realTarget, $realRoot)) {
+            $storage = Storage::disk($disk);
+            $rel = self::sanitizePath((string) $request->path);
+
+            if ($rel === null || $rel === '') {
                 return response()->json(['ok' => false, 'error' => 'Access denied'], 403);
             }
-            if (!file_exists($target)) {
+
+            $isFile = $storage->exists($rel);
+            $isDirectory = $storage->directoryExists($rel);
+
+            if (!$isFile && !$isDirectory) {
                 return response()->json(['ok' => false, 'error' => 'File or directory not found'], 404);
             }
-            if (!is_writable($target)) {
-                return response()->json(['ok' => false, 'error' => 'File or directory not writable'], 403);
-            }
-            if (is_dir($target)) {
-                $files = new \RecursiveIteratorIterator(
-                    new \RecursiveDirectoryIterator($target, \FilesystemIterator::SKIP_DOTS),
-                    \RecursiveIteratorIterator::CHILD_FIRST
-                );
-                $success = true;
-                foreach ($files as $file) {
-                    $filePath = $file->getRealPath();
-                    if ($file->isDir()) {
-                        if (!rmdir($filePath)) {
-                            $success = false;
-                            break;
-                        }
-                    } else {
-                        if (!unlink($filePath)) {
-                            $success = false;
-                            break;
-                        }
-                    }
-                }
-                if ($success && !rmdir($target)) {
-                    $success = false;
-                }
-                if (!$success) {
+
+            if ($isDirectory) {
+                if (!$storage->deleteDirectory($rel)) {
                     throw new \Exception('Failed to delete directory');
                 }
             } else {
-                if (!unlink($target)) {
+                if (!$storage->delete($rel)) {
                     throw new \Exception('Failed to delete file');
                 }
             }
+
             return response()->json(['ok' => true]);
         } catch (\Exception $e) {
             return response()->json([
@@ -344,17 +320,67 @@ class FileManagerController
         }
     }
 
+    /**
+     * Stream a stored file response by sanitized relative path.
+     */
     public function serveFile(Request $request, $path)
     {
         $disk = config('filament-filemanager.disk', 'local');
-        $root = Storage::disk($disk)->path('');
-        $filePath = $root . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $path);
-        $realFilePath = realpath($filePath) ?: $filePath;
-        $realRoot = realpath($root) ?: $root;
-        if (!str_starts_with($realFilePath, $realRoot) || !is_file($filePath)) {
+        $storage = Storage::disk($disk);
+        $normalizedPath = self::sanitizePath((string) $path);
+
+        if ($normalizedPath === null || $normalizedPath === '' || !$storage->exists($normalizedPath)) {
             abort(404, 'File not found');
         }
-        $mime = mime_content_type($filePath);
-        return response()->file($filePath, ['Content-Type' => $mime]);
+
+        $mime = $storage->mimeType($normalizedPath) ?: 'application/octet-stream';
+
+        return $storage->response($normalizedPath, null, ['Content-Type' => $mime]);
+    }
+
+    /**
+     * Normalize and validate a relative path; returns null when invalid.
+     */
+    private static function sanitizePath(string $path): ?string
+    {
+        $normalized = trim(str_replace('\\', '/', $path), '/');
+
+        if ($normalized === '') {
+            return '';
+        }
+
+        $segments = explode('/', $normalized);
+
+        foreach ($segments as $segment) {
+            if ($segment === '' || $segment === '.' || $segment === '..') {
+                return null;
+            }
+        }
+
+        return implode('/', $segments);
+    }
+
+    /**
+     * Read file size from storage with a safe fallback.
+     */
+    private function size($storage, string $path): int
+    {
+        try {
+            return (int) $storage->size($path);
+        } catch (\Throwable $e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Read last modified timestamp from storage with a safe fallback.
+     */
+    private function lastModified($storage, string $path): ?int
+    {
+        try {
+            return (int) $storage->lastModified($path);
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 }
