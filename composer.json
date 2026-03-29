@@ -1,5 +1,5 @@
 {
-  "name": "amirhellboy/filament-filemanager",
+  "name": "awttechnology/filament-filemanager",
   "description": "File Manager for Filament",
   "license": "MIT",
   "keywords": [
@@ -20,13 +20,13 @@
   "require-dev": {},
   "autoload": {
     "psr-4": {
-      "Amirhellboy\\FilamentFileManager\\": "src/"
+      "AwtTechnology\\FilamentFileManager\\": "src/"
     }
   },
   "extra": {
     "laravel": {
       "providers": [
-        "Amirhellboy\\FilamentFileManager\\Providers\\FileManagerServiceProvider"
+        "AwtTechnology\\FilamentFileManager\\Providers\\FileManagerServiceProvider"
       ]
     }
   }

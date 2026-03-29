@@ -8,13 +8,13 @@
 1-Install the package via composer
 
 ```bash
-composer require amirhellboy/filament-filemanager
+composer require awttechnology/filament-filemanager
 ```
 
 2-Publish assets
 
 ```bash
-php artisan vendor:publish --provider="Amirhellboy\FilamentFileManager\Providers\FileManagerServiceProvider"
+php artisan vendor:publish --provider="AwtTechnology\FilamentFileManager\Providers\FileManagerServiceProvider"
 ```
 
 
@@ -23,7 +23,7 @@ php artisan vendor:publish --provider="Amirhellboy\FilamentFileManager\Providers
 The editor extends the default Field class so most other methods available on that class can be used when adding it to a form.
 
 ```php
-use Amirhellboy\FilamentFileManager\Forms\Components\FileManagerPicker;
+use AwtTechnology\FilamentFileManager\Forms\Components\FileManagerPicker;
 
 FileManagerPicker::make('avatar')
 	->columnSpanFull()
